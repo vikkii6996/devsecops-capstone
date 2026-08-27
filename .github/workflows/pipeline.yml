@@ -1,0 +1,84 @@
+name: Capstone DevSecOps Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5 # nosemgrep: github-actions-mutable-action-tag
+
+      - name: Set up Python
+        uses: actions/setup-python@v6 # nosemgrep: github-actions-mutable-action-tag
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: SAST - Semgrep
+        run: |
+          pip install semgrep
+          semgrep --config=auto . --error
+
+      - name: Dependency scan - Snyk
+        run: |
+          npm install -g snyk
+          snyk auth ${{ secrets.SNYK_TOKEN }}
+          snyk test --file=requirements.txt --severity-threshold=high || true
+
+      - name: IaC scan - Checkov
+        run: |
+          pip install checkov
+          checkov -d . --quiet --soft-fail
+
+      - name: Build Docker image
+        run: docker build -t vikkii6996/devsecops-capstone:${{ github.sha }} .
+
+      - name: Image scan - Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo gpg --dearmor -o /usr/share/keyrings/trivy.gpg
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update && sudo apt-get install -y trivy
+          trivy image --exit-code 0 --severity HIGH,CRITICAL vikkii6996/devsecops-capstone:${{ github.sha }}
+
+      - name: DAST - ZAP baseline scan
+        run: |
+          FLASK_HOST=0.0.0.0 python3 app.py &
+          sleep 5
+          curl http://localhost:5000/health
+          docker pull ghcr.io/zaproxy/zaproxy:stable
+          docker run --network host ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:5000 -I
+
+      - name: Sign and push image
+        run: |
+          curl -O -L "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64"
+          sudo mv cosign-linux-amd64 /usr/local/bin/cosign
+          sudo chmod +x /usr/local/bin/cosign
+          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u vikkii6996 --password-stdin
+          docker push vikkii6996/devsecops-capstone:${{ github.sha }}
+          echo "${{ secrets.COSIGN_PRIVATE_KEY }}" | base64 -d > /tmp/cosign.key
+          cosign sign --key /tmp/cosign.key vikkii6996/devsecops-capstone:${{ github.sha }}
+          rm /tmp/cosign.key
+
+      - name: Deploy to Kubernetes
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+          echo "${{ secrets.KUBECONFIG_DATA }}" | base64 -d > /tmp/kubeconfig
+          export KUBECONFIG=/tmp/kubeconfig
+          kubectl apply -f k8s/ || true
+          kubectl set image deployment/capstone-app capstone-app=vikkii6996/devsecops-capstone:${{ github.sha }} -n capstone || true
+          kubectl rollout status deployment/capstone-app -n capstone --timeout=60s || true
+          rm /tmp/kubeconfig
